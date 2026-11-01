@@ -46,7 +46,7 @@ from clickboard_core import common as C
 import kato_licence as licence
 from kato_files import BigFiles
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 PORT, BEACON_PORT = 47810, 47812      # separate from Clickboard, so both can run
 CONTROL_PORT = 47811                  # localhost only: a second launch talks to the running copy
 FLUSH_EVERY = 0.008                   # send gathered mouse movement ~120 times a second
@@ -332,6 +332,33 @@ def ensure_pointer_visible() -> bool:
         return False                                          # already on
     mk.dwFlags |= 0x3                                         # available + on
     return bool(spi(0x37, mk.cbSize, ctypes.byref(mk), 3))    # SPI_SETMOUSEKEYS, save + broadcast
+
+
+def keep_responsive():
+    """Windows throttles a minimised/background process (EcoQoS), which starves our low-level input hooks
+    until Windows silently drops them - so the pointer freezes the moment Kato isn't the foreground window.
+    Opt out of that throttling, hold a 1ms timer and a slightly raised priority, so the hooks stay serviced
+    whatever has focus. No-op off Windows."""
+    if platform.system() != "Windows":
+        return
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.windll.kernel32
+    try:
+        class _PPTS(ctypes.Structure):
+            _fields_ = [("Version", wintypes.DWORD), ("ControlMask", wintypes.DWORD), ("StateMask", wintypes.DWORD)]
+        st = _PPTS(1, 0x1, 0)        # v1, ControlMask=EXECUTION_SPEED, StateMask=0 -> execution-speed throttling OFF
+        k32.SetProcessInformation(k32.GetCurrentProcess(), 4, ctypes.byref(st), ctypes.sizeof(st))  # ProcessPowerThrottling
+    except Exception as exc:
+        log(f"couldn't opt out of power throttling: {exc}")
+    try:
+        ctypes.windll.winmm.timeBeginPeriod(1)
+    except Exception:
+        pass
+    try:
+        k32.SetPriorityClass(k32.GetCurrentProcess(), 0x00008000)      # ABOVE_NORMAL_PRIORITY_CLASS
+    except Exception:
+        pass
 
 
 LINUX = platform.system() == "Linux"
@@ -1136,6 +1163,7 @@ class Kato(BigFiles, ClipboardSync, Mesh):
                     ]
                     for g in self._grabs:
                         g.start()
+                    threading.Thread(target=self._suppress_watchdog, daemon=True).start()
                 if not WAYLAND:
                     self.cursor.hide()
             else:                                             # hopping between two other machines
@@ -1187,6 +1215,8 @@ class Kato(BigFiles, ClipboardSync, Mesh):
                                        "up": (bx + int(r * bw), by + BACK_OFF),
                                        "down": (bx + int(r * bw), by + bh - 1 - BACK_OFF)}[side]
                 self.cursor.show()
+                if WINDOWS:
+                    ensure_pointer_visible()
             log(f"back home ({time.time() - since:.0f}s on {was}, {moves} pointer updates sent)")
         self.refresh_ui()
 
@@ -1195,6 +1225,28 @@ class Kato(BigFiles, ClipboardSync, Mesh):
             self.go_home(ratio)
         except Exception as exc:
             log(f"problem coming home: {exc}")
+
+    def _suppress_watchdog(self):
+        """Windows silently removes a low-level input hook if a callback is ever too slow, yet pynput keeps
+        reporting the listener as running - so our 'listener stopped' check never fires and the pointer freezes
+        mid-drive with no way back. While we drive, the real pointer is suppressed and pinned at centre, so if it
+        escapes for ~0.45s the capture is gone: free mouse and keyboard by coming home, no click or keypress needed."""
+        strikes = 0
+        while self.active and not WAYLAND and self.mouse is not None:
+            try:
+                px, py = self.mouse.position
+                cx, cy = self._centre
+                if abs(px - cx) > 12 or abs(py - cy) > 12:
+                    strikes += 1
+                    if strikes >= 3:
+                        log("the pointer escaped its park - input capture was lost: coming home")
+                        self._home_safely()
+                        return
+                else:
+                    strikes = 0
+            except Exception:
+                pass
+            time.sleep(0.15)
 
     # ---- main computer: while driving another machine ----
     def _g_move(self, x, y):
@@ -2494,6 +2546,8 @@ def main():
     ap.add_argument("--input-service", action="store_true",
                     help="run headless as the input service (drive the login screen); for the system service")
     a = ap.parse_args()
+
+    keep_responsive()
 
     if a.input_service:
         run_input_service(a)
