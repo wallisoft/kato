@@ -46,7 +46,7 @@ from clickboard_core import common as C
 import kato_licence as licence
 from kato_files import BigFiles
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 PORT, BEACON_PORT = 47810, 47812      # separate from Clickboard, so both can run
 CONTROL_PORT = 47811                  # localhost only: a second launch talks to the running copy
 FLUSH_EVERY = 0.008                   # send gathered mouse movement ~120 times a second
@@ -664,6 +664,28 @@ def win_cursor_hidden():
     return not (ci.flags & 0x1)                             # CURSOR_SHOWING
 
 
+try:
+    from kato_capture import caps_light_on
+except Exception:                           # not this platform
+    def caps_light_on():
+        return None
+
+
+def win_caps_on():
+    """Windows: is Caps Lock on for the window that has the keyboard? Asked the way that window sees it,
+    because a background thread's own view of the lock keys goes stale."""
+    import ctypes
+    u, k = ctypes.windll.user32, ctypes.windll.kernel32
+    me = k.GetCurrentThreadId()
+    them = u.GetWindowThreadProcessId(u.GetForegroundWindow(), None)
+    joined = bool(them and them != me and u.AttachThreadInput(me, them, True))
+    try:
+        return bool(u.GetKeyState(0x14) & 1)
+    finally:
+        if joined:
+            u.AttachThreadInput(me, them, False)
+
+
 def key_to_wire(key):
     if isinstance(key, keyboard.Key):
         return {"name": key.name}
@@ -746,6 +768,7 @@ class Kato(BigFiles, ClipboardSync, Mesh):
         self._acc_lock = threading.Lock()
         self._switch_lock = threading.Lock()
         self._sent_down = {}
+        self._down_wire, self._caps_swap, self._caps_tapped = {}, False, 0.0   # see _g_press, _caps_off_here
         self._grabs, self._watchers = [], []
         self._esc_times = []
         self._xfer_init()                    # large copies, see kato_files.py
@@ -1151,11 +1174,13 @@ class Kato(BigFiles, ClipboardSync, Mesh):
                 if WAYLAND:
                     pass                                      # the desktop has already handed us the input
                 elif LINUX:
+                    self._caps_swap = bool(caps_light_on())   # X11 reports letters without Caps Lock applied
                     self.mouse.position = self._centre
                     if not self.xgrab.grab():
                         log("couldn't take the keyboard and pointer (another app has them): not crossing")
                         return
                 else:
+                    self._caps_swap = False                   # Windows reports letters with its Caps Lock already applied
                     self.mouse.position = self._centre
                     self._grabs = [
                         mouse.Listener(on_move=self._g_move, on_click=self._g_click, on_scroll=self._g_scroll, suppress=True),
@@ -1336,6 +1361,39 @@ class Kato(BigFiles, ClipboardSync, Mesh):
         except Exception as exc:
             log(f"scroll handling failed: {exc}")
 
+    def _cased(self, wire):
+        """Apply this computer's Caps Lock to a letter that is about to be sent (see _g_press)."""
+        ch = (wire or {}).get("char")
+        if self._caps_swap and ch and len(ch) == 1 and ch.isalpha() and len(ch.swapcase()) == 1:
+            return {"char": ch.swapcase()}
+        return wire
+
+    def _caps_off_here(self):
+        """Letters arrive from the main computer already in their case. If THIS machine's own Caps Lock is on,
+        a plain letter typed here would be flipped again, so switch it off while we are being driven."""
+        now = time.time()
+        if now - self._caps_tapped < 0.5:
+            return                                      # just tapped: give the lock time to catch up
+        try:
+            if WINDOWS:
+                if not win_caps_on():
+                    return
+                import ctypes
+                u = ctypes.windll.user32
+                u.keybd_event(0x14, 0x3A, 0, 0)
+                u.keybd_event(0x14, 0x3A, 2, 0)
+            elif self.uinput:
+                if not caps_light_on():
+                    return
+                self.uinput.key({"name": "caps_lock"}, True)
+                self.uinput.key({"name": "caps_lock"}, False)
+            else:
+                return
+            self._caps_tapped = now
+            log("this machine's Caps Lock was on: switched it off (the main computer decides capitals)")
+        except Exception as exc:
+            log(f"couldn't check Caps Lock here: {exc}")
+
     def _g_press(self, key):
         try:
             if key == RETURN_KEY:
@@ -1348,9 +1406,15 @@ class Kato(BigFiles, ClipboardSync, Mesh):
                     self._esc_times = []
                     threading.Thread(target=self._home_safely, daemon=True).start()
                     return
-            wire = key_to_wire(key)
+            if key == keyboard.Key.caps_lock:
+                # This computer decides capitals and sends each letter already in its case. Caps Lock itself is
+                # never passed on, or the other machine would flip the letters a second time.
+                self._caps_swap = not self._caps_swap
+                return
+            wire = self._cased(key_to_wire(key))
             link = self.link_to(self.active)
             if wire and link:
+                self._down_wire[key] = wire
                 self._sent_down[json.dumps(wire, sort_keys=True)] = wire
                 self._send(link, {"type": "kvm_key", "key": wire, "down": True})
         except Exception as exc:
@@ -1359,7 +1423,9 @@ class Kato(BigFiles, ClipboardSync, Mesh):
 
     def _g_release(self, key):
         try:
-            wire = key_to_wire(key)
+            if key == keyboard.Key.caps_lock:
+                return
+            wire = self._down_wire.pop(key, None) or self._cased(key_to_wire(key))   # up the way it went down
             link = self.link_to(self.active)
             if wire and link:
                 self._sent_down.pop(json.dumps(wire, sort_keys=True), None)
@@ -1493,6 +1559,12 @@ class Kato(BigFiles, ClipboardSync, Mesh):
                 return
             self.mouse.scroll(dx, dy)
         elif t == "kvm_key" and self.driven_by is link:
+            wire_key = header.get("key") or {}
+            if str(wire_key.get("name", "")).lower() == "caps_lock":
+                return                  # the main computer decides capitals (older versions still send this key)
+            typed = str(wire_key.get("char", ""))
+            if header.get("down") and len(typed) == 1 and typed.isalpha():
+                self._caps_off_here()
             if self.uinput:
                 try:
                     self.uinput.key(header.get("key") or {}, bool(header.get("down")))

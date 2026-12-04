@@ -20,6 +20,24 @@ EDGE = {v: k for k, v in SIDE.items()}
 OPPOSITE = {"left": "right", "right": "left", "up": "down", "down": "up"}
 BUTTONS = {0x110: "left", 0x111: "right", 0x112: "middle"}
 KEY_ESC, KEY_SCROLLLOCK, KEY_CAPSLOCK = 1, 70, 58
+
+
+def caps_light_on():
+    """Is this computer's Caps Lock on? Read from the keyboard lights, which follow the real state on both
+    Wayland and X11. None if there is no light to read."""
+    import glob
+    seen = None
+    for path in glob.glob("/sys/class/leds/*::capslock/brightness"):
+        try:
+            with open(path) as f:
+                on = f.read().strip() not in ("", "0")
+        except OSError:
+            continue
+        if on:
+            return True
+        seen = False
+    return seen
+
 SHIFTS, ALTGR = (42, 54), 100
 # physical keys that travel by name (the names the other machines already understand)
 NAMES = {42: "shift", 54: "shift_r", 29: "ctrl", 97: "ctrl_r", 56: "alt", 100: "alt_gr", 125: "cmd", 126: "cmd_r",
@@ -279,6 +297,11 @@ class WaylandCapture:
 
     def _activated(self, side, x, y, zone=None):
         a = self.app
+        # Start each visit from what this keyboard's Caps Lock light says. Keys pressed here at home never
+        # reach us, so a count of presses carried over from the last visit can be out of date.
+        lit = caps_light_on()
+        if lit is not None:
+            self.caps = lit
         # With several screens of different sizes, "halfway down the edge" must mean halfway down the screen the
         # pointer actually left by, not halfway down the whole desktop.
         self.home = (zone[2], zone[3], max(zone[0], 1), max(zone[1], 1)) if zone and len(zone) == 4 else None
@@ -334,8 +357,12 @@ class WaylandCapture:
         a = self.app
         if code in SHIFTS or code == ALTGR:
             (self.mods.add if down else self.mods.discard)(code)
-        if code == KEY_CAPSLOCK and down:
-            self.caps = not self.caps
+        if code == KEY_CAPSLOCK:
+            # This computer decides capitals: every letter is sent already in its case, so Caps Lock itself is
+            # never passed on (if it were, the other machine would flip the letters a second time).
+            if down:
+                self.caps = not self.caps
+            return
         if not a.active:
             return
         link = a.link_to(a.active)
