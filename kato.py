@@ -35,7 +35,7 @@ try:
     from pynput import keyboard, mouse
 except Exception:                      # a headless box has no display; the input service injects via uinput only
     keyboard = mouse = None
-from PySide6.QtCore import QObject, QPoint, QRect, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QMetaObject, QObject, QPoint, QRect, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QCursor, QDesktopServices, QFont, QFontDatabase, QIcon, QPainter, QPen, QPixmap, QTextOption
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu,
                                QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSystemTrayIcon, QVBoxLayout, QWidget)
@@ -49,6 +49,7 @@ from kato_files import BigFiles
 VERSION = "1.2.2"
 PORT, BEACON_PORT = 47810, 47812      # separate from Clickboard, so both can run
 CONTROL_PORT = 47811                  # localhost only: a second launch talks to the running copy
+TEST_API_HOURS = 12                   # the test API switches itself off this long after it was switched on
 FLUSH_EVERY = 0.008                   # send gathered mouse movement ~120 times a second
 BACK_OFF = 24                         # pixels inside the edge when the pointer comes home
 RETURN_KEY = keyboard.Key.scroll_lock if keyboard else None   # master-side 'come home' key; unused by the headless service
@@ -715,6 +716,7 @@ class Bridge(QObject):
     notify = Signal(str)
     open_settings = Signal()
     pointer = Signal(int, int, bool)    # stand-in pointer: x, y (screen pixels), show
+    sink = Signal(str)                  # test API: open / clear / close the window that typed text lands in
 
 
 class Kato(BigFiles, ClipboardSync, Mesh):
@@ -752,6 +754,11 @@ class Kato(BigFiles, ClipboardSync, Mesh):
         self.hw = hardware_ids()        # this machine's network-card addresses
         self.machine_hw = {}            # machine name -> its addresses, as reported
         self._stand_in = False          # Windows: our own pointer is showing (Windows hid its own)
+        self._test_drive = False        # test API: driving a machine without having taken this one's input
+        self._test_driven = False       # test API: this machine is being test-driven (so its keys are noted)
+        self._test_keys = []            # test API: the keys that arrived while this machine was driven
+        self._test_wait = {}            # test API: answers awaited from other machines
+        self._sink_text = None          # test API: what has been typed into the sink window (None: it is closed)
         self.latest = None              # newest release on GitHub, once checked
         self._check_now = False         # look for an update at the next opportunity (the settings window opened)
         # Kato Pro: the group's licence key and when it was last changed. The newest change wins on every
@@ -1167,6 +1174,10 @@ class Kato(BigFiles, ClipboardSync, Mesh):
             link = self.link_to(target)
             if not link or target not in self.sizes:
                 return
+            if self._test_drive:                              # a real crossing during a test drive: end the test first
+                self._exit_active()
+                self.active = None
+                self._test_drive = False
             if self.active is None:                           # leaving home: take the input
                 bx, by, bw, bh = self.bounds
                 self._home_side = home_side or "right"
@@ -1224,7 +1235,10 @@ class Kato(BigFiles, ClipboardSync, Mesh):
             self.active = None
             r = 0.5 if ratio is None else min(max(float(ratio), 0.0), 1.0)
             side = self._home_side
-            if WAYLAND:
+            test_drive, self._test_drive = self._test_drive, False
+            if test_drive:
+                pass                                          # a test drive never took the input: nothing to hand back
+            elif WAYLAND:
                 if self.capture:                              # hand the input back; the pointer returns inside our edge
                     self.capture.release_home(side, r)
             else:
@@ -1434,6 +1448,181 @@ class Kato(BigFiles, ClipboardSync, Mesh):
             log(f"key handling failed, coming home to be safe: {exc}")
             threading.Thread(target=self._home_safely, daemon=True).start()
 
+    # ---- test API ----
+    # FOR TESTING KATO ONLY. It lets a program check Kato end to end with no hands on a keyboard: drive a machine,
+    # type at it, and ask that machine what arrived ("kato --test ..."). That is a way to type on another computer
+    # from a script, so it is fenced in:
+    #   * OFF unless switched on, on each machine separately ("kato --test-api on"), by the person at that machine.
+    #   * It switches itself OFF again after TEST_API_HOURS, so it can't be left on by accident.
+    #   * On this machine, commands need the secret in the switch file, which only this user can read: another
+    #     user or a program without access to this account can't use it.
+    #   * Only the main computer may question another machine, and only one that has switched its own test API on.
+    #     A machine that hasn't is never driven or typed at by a test.
+    #   * Keys are noted only during a test drive, which says so when it starts. Ordinary typing is never noted.
+    #   * While it is on, the tray tip and the log say so.
+    def _test_on(self):
+        return test_api_on()
+
+    def _test_local(self, op, arg=None):
+        """One test question about THIS machine."""
+        if op == "state":
+            try:
+                caps = bool(win_caps_on() if WINDOWS else caps_light_on())
+            except Exception:
+                caps = None
+            drv = self.driven_by
+            return {"name": self.cfg.name, "version": VERSION, "main": bool(self.is_master()),
+                    "session": "windows" if WINDOWS else "wayland" if WAYLAND else "x11",
+                    "active": self.active, "test_drive": self._test_drive,
+                    "driven_by": self.peers.get(drv.peer_id, {}).get("name") if drv else None,
+                    "peers": sorted({self.peers.get(l.peer_id, {}).get("name", "?") for l in list(self.links.values()) if l.alive}),
+                    "versions": dict(self.versions), "caps_lock": caps, "caps_swap": bool(self._caps_swap)}
+        if op == "received":
+            keys, self._test_keys = "".join(self._test_keys), []       # handed over once, then gone
+            return {"keys": keys}
+        if op == "clear":
+            self._test_keys.clear()
+            if self._sink_text is not None:
+                self.bridge.sink.emit("clear")
+            return {"ok": True}
+        if op == "sink_open":
+            self._sink_text = ""
+            self.bridge.sink.emit("open")
+            return {"ok": True}
+        if op == "sink_read":
+            return {"open": self._sink_text is not None, "text": self._sink_text or ""}
+        if op == "sink_close":
+            self.bridge.sink.emit("close")
+            return {"ok": True}
+        return {"error": f"no test question called {op!r}"}
+
+    def _test_ask(self, target, op, arg=None, wait=3.0):
+        """The same question, put to another machine over its Kato link."""
+        link = self.link_to(target)
+        if not link:
+            return {"error": f"{target} isn't connected"}
+        rid, slot = secrets.token_hex(4), []
+        self._test_wait[rid] = slot
+        try:
+            link.send({"type": "test_req", "id": rid, "op": op, "arg": arg})
+            end = time.time() + wait
+            while not slot and time.time() < end:
+                time.sleep(0.02)
+        finally:
+            self._test_wait.pop(rid, None)
+        return slot[0] if slot else {"error": f"no answer from {target}: an older Kato there, or its test API is off"}
+
+    def _test_go(self, target):
+        """Drive `target` as a crossing would, but leave this machine's own keyboard and mouse alone."""
+        with self._switch_lock:
+            link = self.link_to(target)
+            if not link or target not in self.sizes:
+                return {"error": f"{target} isn't connected"}
+            if not self.is_master() or not self.kvm_on():
+                return {"error": "this isn't the main computer"}
+            if self.active:
+                return {"error": f"already controlling {self.active}"}
+            if "error" in self._test_ask(target, "state", wait=2.0):
+                return {"error": f"{target} hasn't switched its test API on (or runs an older Kato): not driving it"}
+            w, h = self.sizes[target]
+            self.vpos = [w // 2, h // 2]
+            self._test_drive = True
+            self.active = target
+            self._last_alive = time.time()
+            self._ctl_since, self._ctl_moves = time.time(), 0
+            link.send({"type": "kvm_enter", "test": True})
+            link.send({"type": "kvm_pos", "x": int(self.vpos[0]), "y": int(self.vpos[1])})
+            if not getattr(self, "_flushing", False):
+                threading.Thread(target=self._flush_loop, daemon=True).start()
+            log(f"test: now controlling {target} (this machine's keyboard and mouse stay here)")
+        self.refresh_ui()
+        return {"ok": True}
+
+    def _test_click(self):
+        link = self.link_to(self.active)
+        if not link:
+            return {"error": "not controlling anything: go NAME first"}
+        for down in (True, False):
+            self._send(link, {"type": "kvm_btn", "button": "left", "down": down})
+            time.sleep(0.05)
+        return {"ok": True}
+
+    def _test_type(self, text):
+        """Type through the same path a captured key takes. {caps} presses Caps Lock; {enter}, {tab}... by name."""
+        if not self.active:
+            return {"error": "not controlling anything: go NAME first"}
+        keys = 0
+        for tok in re.findall(r"\{[a-z_0-9]+\}|.", text, flags=re.S):
+            if len(tok) > 1:
+                name = {"caps": "caps_lock"}.get(tok[1:-1], tok[1:-1])
+                key = getattr(keyboard.Key, name, None)
+                if key is None:
+                    return {"error": f"no key called {tok}"}
+            else:
+                key = {" ": keyboard.Key.space, "\n": keyboard.Key.enter, "\t": keyboard.Key.tab}.get(tok) \
+                    or keyboard.KeyCode.from_char(tok)
+            self._g_press(key)
+            time.sleep(0.012)
+            self._g_release(key)
+            time.sleep(0.012)
+            keys += 1
+        return {"ok": True, "keys": keys}
+
+    def _test_run(self, target, text, sink=False):
+        """The whole check in one go: drive `target`, type `text`, and report what arrived there."""
+        before = self._test_ask(target, "state")
+        if "error" in before:
+            return before                                     # it hasn't opted in: never type at it
+        out = {"target": target, "version": before.get("version"), "session": before.get("session"),
+               "sent": text, "caps_before": before.get("caps_lock")}
+        self._test_ask(target, "clear")
+        if sink:
+            self._test_ask(target, "sink_open")
+            time.sleep(0.8)
+        went = self._test_go(target)
+        if "error" in went:
+            return dict(out, **went)
+        try:
+            if sink:
+                self._test_click()
+                time.sleep(0.3)
+            typed = self._test_type(text)
+            if "error" in typed:
+                out.update(typed)
+            time.sleep(0.4)
+            out["received"] = self._test_ask(target, "received").get("keys")
+            if sink:
+                out["sink"] = self._test_ask(target, "sink_read").get("text")
+            out["caps_after"] = self._test_ask(target, "state").get("caps_lock")
+        finally:
+            self.go_home()
+            if sink:
+                self._test_ask(target, "sink_close")
+        return out
+
+    def _test_command(self, line):
+        """A line from the local control port, after the word 'test'."""
+        word, _, rest = line.strip().partition(" ")
+        rest = rest.strip()
+        if word in ("", "state"):
+            return self._test_local("state")
+        if word == "ask":
+            name, _, op = rest.partition(" ")
+            return self._test_ask(name, op.strip() or "state")
+        if word == "go":
+            return self._test_go(rest)
+        if word == "home":
+            self.go_home()
+            return {"ok": True}
+        if word == "type":
+            return self._test_type(rest)
+        if word == "click":
+            return self._test_click()
+        if word in ("run", "runsink"):
+            name, _, text = rest.partition(" ")
+            return self._test_run(name, text, sink=(word == "runsink"))
+        return self._test_local(word)
+
     # ---- frames from other machines ----
     def on_frame(self, link, header, payload):
         t = header.get("type")
@@ -1441,6 +1630,21 @@ class Kato(BigFiles, ClipboardSync, Mesh):
             ClipboardSync.on_frame(self, link, header, payload)
             return
         if self.on_transfer_frame(link, header):              # two machines agreeing a large copy
+            return
+        if t == "test_req":                                   # test API: another machine asks about this one
+            who = self.peers.get(link.peer_id, {}).get("name", "")
+            if not self._test_on():
+                data = {"error": "the test API is off on this machine"}
+            elif not who or who != self.master():
+                data = {"error": "only the main computer may ask"}
+            else:
+                data = self._test_local(str(header.get("op", "")), header.get("arg"))
+            link.send({"type": "test_rep", "id": header.get("id"), "data": data})
+            return
+        if t == "test_rep":
+            slot = self._test_wait.get(header.get("id"))
+            if slot is not None:
+                slot.append(header.get("data") or {})
             return
         bx, by, bw, bh = self.bounds
         if t == "screen":
@@ -1511,6 +1715,11 @@ class Kato(BigFiles, ClipboardSync, Mesh):
             if ensure_pointer_visible():
                 self.notify("Turned on Windows Mouse Keys so the pointer stays visible when another machine drives this one.")
             self.driven_by = link
+            self._test_driven = bool(header.get("test")) and self._test_on()
+            if self._test_driven:
+                self._test_keys = []
+                log(f"test: being test-driven by {self.peers.get(link.peer_id, {}).get('name', 'the main computer')}"
+                    " (the keys it types are noted for it to check)")
             threading.Thread(target=self._alive_loop, args=(link,), daemon=True).start()
             self.refresh_ui()
         elif t == "kvm_exit":
@@ -1519,6 +1728,7 @@ class Kato(BigFiles, ClipboardSync, Mesh):
                 self._drv_moves = 0
                 self._release_all()
                 self.driven_by = None
+                self._test_driven = False
                 self.refresh_ui()
         elif t == "kvm_pos" and self.driven_by is link:
             self._drv_moves = getattr(self, "_drv_moves", 0) + 1
@@ -1560,6 +1770,10 @@ class Kato(BigFiles, ClipboardSync, Mesh):
             self.mouse.scroll(dx, dy)
         elif t == "kvm_key" and self.driven_by is link:
             wire_key = header.get("key") or {}
+            if header.get("down") and self._test_driven:      # test API: only a test drive's keys are ever noted
+                ch = str(wire_key.get("char", ""))
+                self._test_keys.append(ch if len(ch) == 1 else "{%s}" % (wire_key.get("name") or wire_key.get("vk") or "?"))
+                del self._test_keys[:-500]
             if str(wire_key.get("name", "")).lower() == "caps_lock":
                 return                  # the main computer decides capitals (older versions still send this key)
             typed = str(wire_key.get("char", ""))
@@ -1811,14 +2025,29 @@ class Kato(BigFiles, ClipboardSync, Mesh):
                 continue
             with conn:
                 try:
-                    cmd = conn.recv(64).decode(errors="ignore").strip()
-                    conn.sendall(b"ok\n")
+                    cmd = conn.recv(4096).decode(errors="ignore").strip()
+                    if cmd == "test" or cmd.startswith("test "):
+                        try:
+                            secret, _, rest = cmd[4:].strip().partition(" ")
+                            if not self._test_on():
+                                ans = {"error": "the test API is off here: kato --test-api on"}
+                            elif not secrets.compare_digest(secret.encode(), test_api_secret().encode()):
+                                ans = {"error": "wrong secret for the test API"}
+                            else:
+                                ans = self._test_command(rest)
+                        except Exception as exc:
+                            ans = {"error": f"{type(exc).__name__}: {exc}"}
+                        conn.sendall((json.dumps(ans) + "\n").encode())
+                        cmd = ""
+                    else:
+                        conn.sendall(b"ok\n")
                 except OSError:
                     continue
             if cmd == "settings":
                 self.bridge.open_settings.emit()
             elif cmd == "quit":
-                QTimer.singleShot(0, QApplication.instance().quit)
+                # asked from this (non-Qt) thread, so queue it for the UI thread: a QTimer started here never fires
+                QMetaObject.invokeMethod(QApplication.instance(), "quit", Qt.QueuedConnection)
 
 
 # ============================== Qt UI ==============================
@@ -2370,6 +2599,8 @@ class Tray:
         app.bridge.refresh.connect(self.refresh)
         app.bridge.notify.connect(lambda m: self.icon.showMessage("Kato", m, QSystemTrayIcon.Information, 6000))
         app.bridge.open_settings.connect(self.open_settings)
+        self.sink = None
+        app.bridge.sink.connect(self.on_sink)
         self.startup = StartupSequences()
         self.stand_in = None
         if WINDOWS:
@@ -2387,6 +2618,26 @@ class Tray:
         else:
             log("this desktop has no tray: opening the settings window instead (open Kato from the app menu to see it again)")
             QTimer.singleShot(1200, self.open_settings)
+
+    def on_sink(self, what):
+        """Test API: a plain window for typed text to land in, so a test can read back what really arrived."""
+        if what == "open":
+            if self.sink is None:
+                self.sink = QPlainTextEdit()
+                self.sink.setWindowTitle("Kato test sink")
+                self.sink.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+                self.sink.textChanged.connect(lambda: setattr(self.app, "_sink_text", self.sink.toPlainText()))
+            self.sink.clear()
+            self.app._sink_text = ""
+            self.sink.showMaximized()
+            self.sink.raise_()
+            self.sink.activateWindow()
+            self.sink.setFocus()
+        elif what == "clear" and self.sink is not None:
+            self.sink.clear()
+        elif what == "close" and self.sink is not None:
+            self.sink.hide()
+            self.app._sink_text = None
 
     def on_activated(self, reason):
         # A plain click shows the menu, the same as a right-click. Linux desktops do this themselves; on Windows a
@@ -2406,7 +2657,7 @@ class Tray:
         if self.stand_in and a.driven_by is None and self.stand_in.isVisible():
             self.stand_in.hide()
             a._stand_in = False
-        colour, tip = a.colour(), f"Kato - {a.status_line()}"
+        colour, tip = a.colour(), f"Kato - {a.status_line()}" + (" [TEST API ON]" if test_api_on() else "")
         if colour != getattr(self, "_colour", None):
             self._colour = colour
             self.icon.setIcon(dot_icon(colour))
@@ -2523,6 +2774,59 @@ class Tray:
         QTimer.singleShot(400, self.qapp.quit)
 
 
+def test_api_file():
+    return C.CONFIG_DIR / "test_api"
+
+
+def test_api_on():
+    """On only while the switch file exists and is younger than TEST_API_HOURS (see "test API" in Kato)."""
+    try:
+        return time.time() - test_api_file().stat().st_mtime < TEST_API_HOURS * 3600
+    except OSError:
+        return False
+
+
+def test_api_secret():
+    try:
+        return test_api_file().read_text().strip() or "-"
+    except OSError:
+        return "-"
+
+
+def test_api_switch(on):
+    f = test_api_file()
+    if on:
+        C.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        f.write_text(secrets.token_hex(16) + "\n")
+        try:
+            os.chmod(f, 0o600)
+        except OSError:
+            pass
+        print(f"Kato's test API is ON on this machine for {TEST_API_HOURS} hours ({f}).\n"
+              "While it is on, a program running as you can drive and type on your other machines that have it on too.\n"
+              "Switch it off with: kato --test-api off")
+    else:
+        try:
+            f.unlink()
+        except OSError:
+            pass
+        print("Kato's test API is OFF on this machine.")
+
+
+def test_api_ask(cmd, wait=40):
+    """Put a test command to the running Kato, and return its answer (a line of JSON)."""
+    with socket.create_connection(("127.0.0.1", CONTROL_PORT), timeout=3) as s:
+        s.settimeout(wait)
+        s.sendall(f"test {test_api_secret()} {cmd}\n".encode())
+        buf = b""
+        while not buf.endswith(b"\n"):
+            part = s.recv(65536)
+            if not part:
+                break
+            buf += part
+    return buf.decode(errors="replace").strip()
+
+
 def send_to_running(cmd: str) -> bool:
     try:
         with socket.create_connection(("127.0.0.1", CONTROL_PORT), timeout=1) as s:
@@ -2617,7 +2921,26 @@ def main():
     ap.add_argument("--quit", action="store_true", help="quit the running copy")
     ap.add_argument("--input-service", action="store_true",
                     help="run headless as the input service (drive the login screen); for the system service")
+    ap.add_argument("--test-api", choices=("on", "off", "status"),
+                    help=f"switch the test API on (for {TEST_API_HOURS} hours) or off on this machine; for testing Kato only")
+    ap.add_argument("--test", metavar="COMMAND",
+                    help="with the test API on: ask the running Kato, e.g. 'state', 'run A8 hello World', 'runsink A8 hello'")
     a = ap.parse_args()
+
+    if a.test_api or a.test:
+        set_app("Kato", VERSION)
+        if a.test_api in ("on", "off"):
+            test_api_switch(a.test_api == "on")
+        elif a.test_api == "status":
+            print("Kato's test API is " + ("ON" if test_api_on() else "OFF") + " on this machine.")
+        if a.test:
+            try:
+                out = test_api_ask(a.test)
+            except OSError as exc:
+                sys.exit(f"Kato isn't running here ({exc})")
+            print(out)
+            sys.exit(1 if not out or out.startswith('{"error"') else 0)
+        return
 
     keep_responsive()
 
@@ -2673,6 +2996,10 @@ def main():
     tick.timeout.connect(lambda: None)
     tick.start(250)
     log(f"Kato {VERSION} as '{app.cfg.name}', screen {app.bounds[2]}x{app.bounds[3]}")
+    if test_api_on():
+        log(f"THE TEST API IS ON here: a program running as you can drive and type on your other machines that have "
+            f"it on too. It switches itself off {TEST_API_HOURS} hours after it was switched on; "
+            f"'kato --test-api off' does it now.")
     if adopted:
         log("settings, layout and licence carried over from AirShare, as Kato used to be called")
     if not app._local_key or not app.cells() or not app.master():
