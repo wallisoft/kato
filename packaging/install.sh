@@ -146,6 +146,13 @@ DESKTOP
         sleep 1
     fi
 
+    # ---- the login-screen service, if this machine has it, is still running the old program (it is root's, so
+    # the pkill above can't touch it): restart it, or two versions of this machine sit on the mesh under one name.
+    if systemctl is-active --quiet kato-input.service 2>/dev/null; then
+        echo "==> Restarting the Kato input service on the new version"
+        sudo systemctl restart --no-block kato-input.service || true
+    fi
+
     # ---- start it, and check that it really is running before saying so
     echo "==> Starting Kato"
     nohup "$DEST/kato" > "$LOG" 2>&1 &

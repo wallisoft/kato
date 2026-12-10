@@ -759,6 +759,8 @@ class Kato(BigFiles, ClipboardSync, Mesh):
         self._test_keys = []            # test API: the keys that arrived while this machine was driven
         self._test_wait = {}            # test API: answers awaited from other machines
         self._sink_text = None          # test API: what has been typed into the sink window (None: it is closed)
+        self._sink_at = None            # test API: the middle of the sink window, as a kvm_pos; and whether
+        self._sink_focus = False        # it is the window being typed into
         self.latest = None              # newest release on GitHub, once checked
         self._check_now = False         # look for an update at the next opportunity (the settings window opened)
         # Kato Pro: the group's licence key and when it was last changed. The newest change wins on every
@@ -1490,7 +1492,10 @@ class Kato(BigFiles, ClipboardSync, Mesh):
             self.bridge.sink.emit("open")
             return {"ok": True}
         if op == "sink_read":
-            return {"open": self._sink_text is not None, "text": self._sink_text or ""}
+            self.bridge.sink.emit("where")                    # (the UI thread looks; give it a moment)
+            time.sleep(0.2)
+            return {"open": self._sink_text is not None, "text": self._sink_text or "",
+                    "at": self._sink_at, "focus": bool(self._sink_focus)}
         if op == "sink_close":
             self.bridge.sink.emit("close")
             return {"ok": True}
@@ -1538,10 +1543,14 @@ class Kato(BigFiles, ClipboardSync, Mesh):
         self.refresh_ui()
         return {"ok": True}
 
-    def _test_click(self):
+    def _test_click(self, at=None):
         link = self.link_to(self.active)
-        if not link:
-            return {"error": "not controlling anything: go NAME first"}
+        if not link or not self._test_drive:
+            return {"error": "not on a test drive: go NAME first"}
+        if at:                                                # move there first (a kvm_pos, as a crossing sends)
+            self.vpos = [int(at[0]), int(at[1])]
+            self._send(link, {"type": "kvm_pos", "x": int(at[0]), "y": int(at[1])})
+            time.sleep(0.15)
         for down in (True, False):
             self._send(link, {"type": "kvm_btn", "button": "left", "down": down})
             time.sleep(0.05)
@@ -1549,8 +1558,8 @@ class Kato(BigFiles, ClipboardSync, Mesh):
 
     def _test_type(self, text):
         """Type through the same path a captured key takes. {caps} presses Caps Lock; {enter}, {tab}... by name."""
-        if not self.active:
-            return {"error": "not controlling anything: go NAME first"}
+        if not self.active or not self._test_drive:
+            return {"error": "not on a test drive: go NAME first"}        # never during a real crossing
         keys = 0
         for tok in re.findall(r"\{[a-z_0-9]+\}|.", text, flags=re.S):
             if len(tok) > 1:
@@ -1568,36 +1577,37 @@ class Kato(BigFiles, ClipboardSync, Mesh):
             keys += 1
         return {"ok": True, "keys": keys}
 
-    def _test_run(self, target, text, sink=False):
-        """The whole check in one go: drive `target`, type `text`, and report what arrived there."""
+    def _test_run(self, target, text):
+        """The whole check in one go: drive `target`, type `text` into a window Kato opens there, and report what
+        arrived. Nothing is typed unless that window has the focus, so a test never types into anything else."""
         before = self._test_ask(target, "state")
         if "error" in before:
             return before                                     # it hasn't opted in: never type at it
         out = {"target": target, "version": before.get("version"), "session": before.get("session"),
                "sent": text, "caps_before": before.get("caps_lock")}
         self._test_ask(target, "clear")
-        if sink:
-            self._test_ask(target, "sink_open")
-            time.sleep(0.8)
+        self._test_ask(target, "sink_open")
+        time.sleep(1.0)
         went = self._test_go(target)
         if "error" in went:
+            self._test_ask(target, "sink_close")
             return dict(out, **went)
         try:
-            if sink:
-                self._test_click()
-                time.sleep(0.3)
+            where = self._test_ask(target, "sink_read")
+            self._test_click(where.get("at"))
+            time.sleep(0.4)
+            if not self._test_ask(target, "sink_read").get("focus"):
+                return dict(out, error=f"the test window on {target} didn't get the focus: nothing typed")
             typed = self._test_type(text)
             if "error" in typed:
                 out.update(typed)
             time.sleep(0.4)
-            out["received"] = self._test_ask(target, "received").get("keys")
-            if sink:
-                out["sink"] = self._test_ask(target, "sink_read").get("text")
+            out["keys"] = self._test_ask(target, "received").get("keys")
+            out["landed"] = self._test_ask(target, "sink_read").get("text")
             out["caps_after"] = self._test_ask(target, "state").get("caps_lock")
         finally:
             self.go_home()
-            if sink:
-                self._test_ask(target, "sink_close")
+            self._test_ask(target, "sink_close")
         return out
 
     def _test_command(self, line):
@@ -1618,9 +1628,9 @@ class Kato(BigFiles, ClipboardSync, Mesh):
             return self._test_type(rest)
         if word == "click":
             return self._test_click()
-        if word in ("run", "runsink"):
+        if word == "run":
             name, _, text = rest.partition(" ")
-            return self._test_run(name, text, sink=(word == "runsink"))
+            return self._test_run(name, text)
         return self._test_local(word)
 
     # ---- frames from other machines ----
@@ -2629,15 +2639,27 @@ class Tray:
                 self.sink.textChanged.connect(lambda: setattr(self.app, "_sink_text", self.sink.toPlainText()))
             self.sink.clear()
             self.app._sink_text = ""
-            self.sink.showMaximized()
+            area = QApplication.primaryScreen().availableGeometry()
+            w, h = min(900, area.width() - 80), min(420, area.height() - 80)
+            self.sink.setGeometry(area.center().x() - w // 2, area.center().y() - h // 2, w, h)
+            self.sink.show()
             self.sink.raise_()
             self.sink.activateWindow()
             self.sink.setFocus()
+        elif what == "where" and self.sink is not None and self.sink.isVisible():
+            # the middle of the window, as the kvm_pos that puts the pointer there (so a click gives it the focus).
+            # Wayland doesn't tell a program where its window is: the desktop centres a new one, so say the middle.
+            screen = QApplication.primaryScreen()
+            c = screen.geometry().center() if WAYLAND else self.sink.frameGeometry().center()
+            scale = screen.devicePixelRatio() if WINDOWS else 1.0
+            bx, by = self.app.bounds[0], self.app.bounds[1]
+            self.app._sink_at = [int(c.x() * scale) - bx, int(c.y() * scale) - by]
+            self.app._sink_focus = self.sink.isActiveWindow()
         elif what == "clear" and self.sink is not None:
             self.sink.clear()
         elif what == "close" and self.sink is not None:
             self.sink.hide()
-            self.app._sink_text = None
+            self.app._sink_text, self.app._sink_at, self.app._sink_focus = None, None, False
 
     def on_activated(self, reason):
         # A plain click shows the menu, the same as a right-click. Linux desktops do this themselves; on Windows a
@@ -2924,7 +2946,7 @@ def main():
     ap.add_argument("--test-api", choices=("on", "off", "status"),
                     help=f"switch the test API on (for {TEST_API_HOURS} hours) or off on this machine; for testing Kato only")
     ap.add_argument("--test", metavar="COMMAND",
-                    help="with the test API on: ask the running Kato, e.g. 'state', 'run A8 hello World', 'runsink A8 hello'")
+                    help="with the test API on: ask the running Kato, e.g. 'state', 'ask A8 state', 'run A8 hello World' ({caps} presses Caps Lock)")
     a = ap.parse_args()
 
     if a.test_api or a.test:
