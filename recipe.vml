@@ -1,0 +1,27 @@
+# Kato: what Bob builds, and where (the recipe's shape is in tools/bob/recipe.py, in the Visualised repo).
+# Kato is Python + PySide6, not a Visualised project, so each build is a command: a script in packaging/.
+# In Bob: the project's name > "From a folder..." > this folder.
+
+@Recipe Kato
+Version=kato.py:VERSION
+
+# The Linux program, compiled here: the tar.gz that install.sh installs, a .deb and an AppImage.
+@Build Linux
+Machine=here
+Kind=command
+Run=packaging/build-linux.sh {version}
+Results=dist/kato-linux-x86_64.tar.gz, dist/install.sh, dist/kato-amd64.deb, dist/Kato-x86_64.AppImage
+
+# Kato-Setup.exe, compiled on the Windows machine (the project is sent there first).
+@Build Windows
+Machine=a8
+Kind=command
+Run=powershell -NoProfile -ExecutionPolicy Bypass -File packaging\build-windows.ps1 -Version {version}
+Results=packaging/Output/Kato-Setup.exe
+
+# Major and minor versions only (1.3.0, not 1.2.3): GitHub's clean build, which also makes the Store package.
+@Build GitHub
+Text=GitHub release
+Kind=github
+Tag=v{version}
+Workflow=Release
